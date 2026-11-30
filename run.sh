@@ -2,9 +2,9 @@
 
 set -Eeuo pipefail
 
-readonly SPEEDQUALITY_VERSION="1.7.2"
+readonly SPEEDQUALITY_VERSION="1.7.3"
 # Keep direct GitHub runs in sync with the signed release and deployed platform.
-readonly FALLBACK_PROBE_VERSION="v1.7.2"
+readonly FALLBACK_PROBE_VERSION="v1.7.3"
 readonly DEFAULT_PROBE_VERSION="__SPEEDQUALITY_PROBE_VERSION__"
 readonly PROBE_VERSION_PLACEHOLDER="__SPEEDQUALITY_""PROBE_VERSION__"
 readonly DEFAULT_NQ_BINDING_ENABLED="__SPEEDQUALITY_NQ_BINDING_ENABLED__"
@@ -2041,6 +2041,7 @@ publish_result() {
   if validate_https_url "$response" && [[ "$response" == "${REPORT_BASE%/}/r/"* ]]; then
     RESULT_PAGE_URL="$response"
     success "分享报告: $RESULT_PAGE_URL"
+    info '公开分享时，可在报告页勾选「脱敏复制」后选择复制格式。导出内容会隐藏服务器 IP 和原报告链接。'
   else
     warn "分享服务返回了无效链接，测速结果只显示在终端"
   fi

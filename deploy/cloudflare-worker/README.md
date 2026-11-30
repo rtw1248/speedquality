@@ -323,8 +323,8 @@ npm run preview:venv
 SpeedQuality 分页预览地址：
 
 ```text
-联合报告中的 SQ 页：http://127.0.0.1:4173/report-speed.html
-独立 SQ 报告：      http://127.0.0.1:4173/report-standalone.html
+联合报告中的 SQ 页：http://127.0.0.1:54173/report-speed.html
+独立 SQ 报告：      http://127.0.0.1:54173/report-standalone.html
 ```
 
 使用 `sqprobe nq-verify` 生成的真实安全快照预览五个 NodeQuality 分页：
@@ -336,5 +336,5 @@ SPEEDQUALITY_PREVIEW_SNAPSHOT=/path/to/nodequality-snapshot.json npm run preview
 也可以将快照保存为仓库根目录的 `.cache/nodequality-snapshot.json`，预览脚本会自动读取。
 `.cache/` 已被 Git 忽略，不会把真实报告数据提交到公开仓库。未提供快照时才使用精简示例。
 
-默认入口 `http://127.0.0.1:4173/report.html` 对应“全部”页，
+默认入口 `http://127.0.0.1:54173/report.html` 对应“全部”页，
 `report-basic.html` 对应“基本信息”页。

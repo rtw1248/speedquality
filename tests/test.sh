@@ -223,6 +223,7 @@ test_short_province_and_default_speed() {
   assert_contains "$output" '单线程；速度档位: 200 Mbps'
   assert_contains "$output" '1.05 GB'
   assert_contains "$output" "分享报告: $REPORT_PAGE"
+  assert_contains "$output" '可在报告页勾选「脱敏复制」后选择复制格式'
   assert_not_contains "$output" '展示链接:'
   pass '-p 是 --province 的短写；仅 IPv4 可用时默认测试 IPv4'
 }
@@ -1079,6 +1080,7 @@ test_report_failure_falls_back_to_image() {
     bash "$RUNNER" -p hb >"$TEST_DIR/report-fallback.out" 2>&1
   assert_contains "$TEST_DIR/report-fallback.out" '分享服务返回了无效链接'
   assert_not_contains "$TEST_DIR/report-fallback.out" '分享报告:'
+  assert_not_contains "$TEST_DIR/report-fallback.out" '脱敏复制'
   assert_not_contains "$TEST_DIR/report-fallback.out" '展示链接:'
   pass '分享服务失败时保留终端结果'
 }
@@ -1155,8 +1157,8 @@ test_version_and_safe_cleanup() {
   printf 'keep\n' > "$temp_parent/user-library/package.dat"
 
   bash "$RUNNER" --version >"$TEST_DIR/version.out" 2>&1
-  assert_contains "$TEST_DIR/version.out" 'SpeedQuality 1.7.2'
-  assert_contains "$TEST_DIR/version.out" 'Probe v1.7.2'
+  assert_contains "$TEST_DIR/version.out" 'SpeedQuality 1.7.3'
+  assert_contains "$TEST_DIR/version.out" 'Probe v1.7.3'
 
   TMPDIR="$temp_parent" report_env \
     bash "$RUNNER" -p hb >"$TEST_DIR/cleanup.out" 2>&1

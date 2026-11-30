@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { renderReport, validateNodeQualitySnapshot } from "./src/index.js";
 
 const host = "127.0.0.1";
-const port = Number(process.env.PORT || 4173);
+const port = Number(process.env.PORT || 54173);
 
 function sampleReport(origin, bindStatus, options = {}) {
   const now = Math.floor(Date.now() / 1000);

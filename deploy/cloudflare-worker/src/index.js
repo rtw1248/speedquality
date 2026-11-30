@@ -2359,9 +2359,164 @@ function markdownCodeBlock(value, language = "text") {
   return `${fence}${safeLanguage}\n${text}\n${fence}`;
 }
 
+const EXPORT_SGR = /\x1b\[[0-9;]*m/g;
+const EXPORT_REPORT_HEADER = /^\s*(?:(?:硬件|网络|IP)\s*质量体检报告|(?:SpeedQuality\s+)?测速报告|(?:hardware|net(?:work)?|IP)\s+quality check report)[ \t]*[:：]/i;
+const EXPORT_IP_FIELD = /^\s*(?:(?:服务器|本机|出口|源|server|local|source|public)\s*)?IP(?:v[46])?(?:\s*(?:地址|网段|address))?[ \t]*[:：]/i;
+const EXPORT_JSON_IP = /"IP(?:v[46])?"\s*:\s*"([^"\s]+)"/gi;
+const EXPORT_LINK_FIELD = /^\s*(?:(?:NodeQuality|SpeedQuality)\s*)?(?:报告链接|report (?:link|url))[ \t]*[:：]/i;
+const EXPORT_ROUTE_PATH = /^\s*(?:地理路径|Geographic Path)\s*[:：]/i;
+const EXPORT_FIRST_HOP = /^\s*(?:0|1)(?:\s*[-–]\s*\d{1,2})?[ \t]+(?:\d+(?:\.\d+)?\s*ms[ \t]+)?/i;
+const EXPORT_ADDRESS = /(?<![a-z0-9_.*])(?:[a-f0-9:*]{0,39}:[a-f0-9:.*]{0,38}[a-f0-9:*]|\d{1,3}(?:\.(?:\d{1,3}|\*)){3})(?:%[a-z0-9_.-]+)?(?:\/\d{1,3})?(?![a-z0-9_*]|\.[a-z0-9.*])/gi;
+const EXPORT_URL = /(?:https?:\/\/|www\.)[^\s<>"'()，。；、]+|(?:\/test)?\/r\/[a-z0-9_-]+[^\s<>"'()\]，。；、]*/gi;
+const EXPORT_IMAGE_OMITTED = "脱敏导出已省略原报告图片。";
+
+function exportNetwork(value) {
+  const [literal, cidr] = String(value || "").trim().split("/");
+  const address = literal.replace(/^::ffff:(?=\d{1,3}\.)/i, "").split("%", 1)[0];
+  const wildcards = (address.match(/\*/g) || []).length;
+  const numeric = address.replace(/\*/g, "0");
+  const v4 = ipv4Parts(numeric);
+  const v6 = v4 ? null : ipv6Parts(numeric);
+  // IPQuality can omit zero hextets in its five-wildcard IPv6 display.
+  const shortV6 = !v4 && !v6 && address.match(/^((?:[a-f0-9]{1,4}:){1,3})\*(?::\*){4}$/i);
+  const parts = v4 || v6 || (shortV6 && ipv6Parts(`${shortV6[1]}:`));
+  if (!parts) return null;
+  const partBits = v4 ? 8 : 16;
+  const size = parts.length * partBits;
+  let prefix = size - wildcards * partBits;
+  if (shortV6) prefix = (shortV6[1].split(":").length - 1) * partBits;
+  if (cidr !== undefined) prefix = Number(cidr);
+  if (!Number.isInteger(prefix) || prefix < partBits || prefix > size) return null;
+  const bits = parts.reduce((number, part) =>
+    (number << BigInt(partBits)) | BigInt(v4 ? part : Number.parseInt(part, 16)), 0n);
+  return { bits, size, prefix };
+}
+
+function hasExportSourceAddress(value, networks) {
+  const candidate = exportNetwork(value);
+  if (!candidate) return false;
+  return networks.some((source) => {
+    if (source.size !== candidate.size) return false;
+    const shift = BigInt(source.size - Math.min(source.prefix, candidate.prefix));
+    return (source.bits >> shift) === (candidate.bits >> shift);
+  });
+}
+
+function applyExportEdits(line, edits) {
+  if (!edits.length) return line;
+  let position = 0;
+  let index = 0;
+  return line.replace(/\x1b\[[0-9;]*m|[^\x1b]+/g, (chunk) => {
+    if (chunk.startsWith("\x1b")) return chunk;
+    const start = position;
+    position += chunk.length;
+    let cursor = start;
+    let output = "";
+    while (edits[index]?.start < position) {
+      const { start: left, end, replacement } = edits[index];
+      if (left >= start) output += chunk.slice(cursor - start, left - start) + replacement;
+      cursor = end;
+      if (end > position) break;
+      index += 1;
+    }
+    return output + chunk.slice(cursor - start);
+  });
+}
+
+function reportExportRedactor(reports, pages, reportUrl) {
+  const networks = new Map();
+  const addAddress = (value) => {
+    const address = exportNetwork(value);
+    if (!address) return;
+    const network = address.bits >> BigInt(address.size - address.prefix);
+    networks.set(`${address.size}/${address.prefix}/${network}`, address);
+  };
+  const reportIds = new Set(reports.flatMap((entry) => [entry.id, entry.sq_source_id]).filter(Boolean));
+  const reportHosts = new Set(["nodequality.com", "sq.yolo2.cc", "report.check.place"]);
+  for (const value of [reportUrl, ...reports.map((entry) => entry.nq_url)]) {
+    const normalized = normalizeHttpsUrl(value);
+    if (!normalized) continue;
+    const url = new URL(normalized);
+    reportHosts.add(url.hostname.replace(/^www\./, ""));
+  }
+  for (const report of reports) addAddress(report.source_ip_masked);
+  const reportTexts = [...pages.map((page) => page.text), ...reports.map((entry) => stripUnsafeTerminalText(entry.speed_text))];
+  for (const content of reportTexts) {
+    for (const match of content.matchAll(EXPORT_JSON_IP)) addAddress(match[1]);
+    for (const line of content.split("\n")) {
+      const field = EXPORT_REPORT_HEADER.exec(line) || EXPORT_IP_FIELD.exec(line);
+      if (!field) continue;
+      for (const match of line.slice(field[0].length).matchAll(EXPORT_ADDRESS)) addAddress(match[0]);
+    }
+  }
+  const sourceNetworks = [...networks.values()];
+  const sourceAddress = (value) => hasExportSourceAddress(value, sourceNetworks);
+  const decodedUrl = (value) => {
+    try { return decodeURIComponent(value); } catch { return value; }
+  };
+  const redactUrl = (value) => {
+    try {
+      const withScheme = /^www\./i.test(value) ? `https://${value}` : value;
+      const url = new URL(withScheme, "https://sq.yolo2.cc");
+      const path = decodedUrl(url.pathname);
+      const host = url.hostname.replace(/^www\./, "");
+      const id = path.match(/^\/(?:test\/)?r\/([a-z0-9_-]+)(?=[/.,;:\]!]|$)/i)?.[1];
+      if ((id && (reportHosts.has(host) || reportIds.has(id))) || host === "report.check.place" ||
+          /\.(?:png|jpe?g|webp|gif|svg)$/i.test(path)) return true;
+      return [...decodedUrl(url.href).matchAll(EXPORT_ADDRESS)].some((match) => sourceAddress(match[0]));
+    } catch {
+      return false;
+    }
+  };
+  return (value, returnRoute = false) => {
+    const lines = [];
+    let carriedStyle = "";
+    for (const line of value.split("\n")) {
+      const plain = line.replace(EXPORT_SGR, "");
+      const field = EXPORT_REPORT_HEADER.exec(plain) || EXPORT_IP_FIELD.exec(plain);
+      const link = EXPORT_LINK_FIELD.exec(plain);
+      if (EXPORT_ROUTE_PATH.test(plain)) returnRoute = true;
+      const firstHop = returnRoute && EXPORT_FIRST_HOP.exec(plain);
+      if (firstHop) {
+        const hopFields = plain.slice(firstHop[0].length).replace(/^\[/, "");
+        const address = hopFields.matchAll(EXPORT_ADDRESS).next().value;
+        if (address?.index === 0 && exportNetwork(address[0])) {
+          carriedStyle += line.match(EXPORT_SGR)?.join("") || "";
+          continue;
+        }
+      }
+      const edits = [];
+      const end = link?.[0].length ?? plain.length;
+      const urls = [...plain.slice(0, end).matchAll(EXPORT_URL)];
+      let offset = field?.[0].length ?? 0;
+      const redactAddresses = (to) => {
+        for (const match of plain.slice(offset, to).matchAll(EXPORT_ADDRESS)) {
+          const start = offset + match.index;
+          if (!field && /(?:版本|version)[：: \t]*v?$/i.test(plain.slice(Math.max(0, start - 16), start))) continue;
+          const address = match[0];
+          if (field ? !exportNetwork(address) : !sourceAddress(address)) continue;
+          const cidr = address.match(/\/\d{1,3}$/)?.[0];
+          const replacement = field ? "" : cidr ? `Prefix${cidr}` : " ".repeat(address.length);
+          edits.push({ start, end: start + address.length, replacement });
+        }
+      };
+      for (const url of urls) {
+        redactAddresses(url.index);
+        offset = url.index + url[0].length;
+        if (redactUrl(url[0])) edits.push({ start: url.index, end: offset, replacement: "" });
+      }
+      redactAddresses(end);
+      if (end < plain.length) edits.push({ start: end, end: plain.length, replacement: "" });
+      lines.push(carriedStyle + applyExportEdits(line, edits));
+      carriedStyle = "";
+    }
+    return lines.join("\n") + carriedStyle;
+  };
+}
+
 function nodeQualityCopyPages(snapshot) {
   const pages = Array.isArray(snapshot?.pages) ? snapshot.pages : [];
-  const normalized = pages.map((page) => {
+  return pages.map((page) => {
     const title = stripUnsafeTerminalText(page?.title) || "NodeQuality";
     if (page?.format === "ansi") {
       const ansi = sanitizeAnsiTerminalText(page.content).trim();
@@ -2382,12 +2537,14 @@ function nodeQualityCopyPages(snapshot) {
     }
     return null;
   }).filter(Boolean);
-  const allPage = normalized.find((page) => page.id === "all" && page.format === "ansi");
-  let exportPages = normalized.filter((page) => page.id !== "all");
+}
+
+function nodeQualityCopyMaterial(pages) {
+  const allPage = pages.find((page) => page.id === "all" && page.format === "ansi");
+  let exportPages = pages.filter((page) => page.id !== "all");
   if (exportPages.length === 0 && allPage) exportPages = [allPage];
-  const imageLines = exportPages
-    .filter((page) => page.format === "image")
-    .map((page) => `${page.title}：${page.url}`);
+  const imageLines = exportPages.filter((page) => page.format === "image" || page.omitted)
+    .map((page) => `${page.title}：${page.omitted ? page.text : page.url}`);
   const plainText = allPage
     ? [allPage.text, ...imageLines].filter(Boolean).join("\n\n")
     : exportPages.map((page) => page.format === "ansi"
@@ -2527,44 +2684,59 @@ function speedCopyMaterial(report, options = {}) {
   const verification = reportVerificationNotice(report);
   const verificationText = verification
     ? `关联校验：${verification.heading}\n${verification.message}` : "";
-  const verificationAnsi = verification
-    ? ansiText(verificationText, { ok: "92", warning: "33", danger: "1;91" }[verification.level], true) : "";
   const speedPlainMaterial = [headerText, verificationText, speedText, trafficText].filter(Boolean).join("\n\n");
-  const speedAnsiMaterial = [headerAnsi, verificationAnsi, speedAnsi, trafficAnsiText].filter(Boolean).join("\n\n");
   const forumSpeedAnsi = renderStructuredSpeedText(report.speed_data, { colored: true, compact: true }) || speedAnsi;
   const forumVerification = verification
     ? ansiText(wrapDisplayText(verificationText), { ok: "92", warning: "33", danger: "1;91" }[verification.level], true) : "";
   const forumAnsiMaterial = [headerAnsi, forumVerification, forumSpeedAnsi, trafficAnsiText].filter(Boolean).join("\n\n");
-  return { speedPlainMaterial, speedAnsiMaterial, forumAnsiMaterial, verificationText };
+  return { speedPlainMaterial, forumAnsiMaterial, verificationText };
 }
 
-export function formatReportCopies(report, options = {}) {
-  const hasNodeQuality = Boolean(report.nq_url);
+function reportCopyInputs(report, options) {
   const reportUrl = normalizeHttpsUrl(options.reportUrl, 2048) ||
     stripUnsafeTerminalText(options.reportPath || "").split("\n", 1)[0];
-  const nodeQualityUrl = hasNodeQuality ? normalizeHttpsUrl(report.nq_url, 2048) : "";
   const reports = sortSQReports(options.sqReports?.length ? options.sqReports : [report]);
   const materials = reports.map((entry) => ({
     report: entry,
     title: reports.length > 1 ? `速度质量 ${formatTime(entry.tested_at)}` : "速度质量",
     ...speedCopyMaterial(linkedNQContext(report, entry), options),
   }));
-  const nodeQuality = nodeQualityCopyPages(options.snapshot);
-  const links = reportLinkLines(nodeQualityUrl, reportUrl);
+  const pages = report.nq_url ? nodeQualityCopyPages(options.snapshot) : [];
+  return { reportUrl, reports, materials, pages, links: reportLinkLines(normalizeHttpsUrl(report.nq_url), reportUrl) };
+}
+
+function formatCopyInputs({ reportUrl, reports, materials, pages, links }, redacted) {
+  if (redacted) {
+    const redact = reportExportRedactor(reports, pages, reportUrl);
+    pages = pages.map((page) => {
+      const title = redact(page.title).trim() || "NodeQuality";
+      if (page.format === "image") {
+        return { ...page, title, format: "ansi", ansi: EXPORT_IMAGE_OMITTED,
+          text: EXPORT_IMAGE_OMITTED, omitted: true, url: "" };
+      }
+      const ansi = redact(page.ansi, /^(?:return-route)(?:-|$)/.test(page.id));
+      return { ...page, title, ansi, text: stripUnsafeTerminalText(ansi) };
+    });
+    materials = materials.map((entry) => {
+      const imageNote = entry.report.speed_url ? `\n\n${EXPORT_IMAGE_OMITTED}` : "";
+      return { ...entry, speedPlainMaterial: redact(entry.speedPlainMaterial) + imageNote,
+        forumAnsiMaterial: redact(entry.forumAnsiMaterial) + imageNote };
+    });
+    links = "";
+  }
+  const nodeQuality = nodeQualityCopyMaterial(pages);
 
   const plain = [];
-  if (hasNodeQuality && nodeQuality.plainText) plain.push(nodeQuality.plainText);
+  if (nodeQuality.plainText) plain.push(nodeQuality.plainText);
   for (const entry of materials) plain.push(entry.speedPlainMaterial);
   if (links) plain.push(links);
 
   const nodeSeek = [":::: tabs"];
-  if (hasNodeQuality) {
-    for (const page of nodeQuality.exportPages) {
-      const body = page.format === "image"
-        ? markdownImage(page)
-        : markdownCodeBlock(page.ansi, "ansi");
-      nodeSeek.push(`::: tab-item ${page.title}\n${body}\n:::`);
-    }
+  for (const page of nodeQuality.exportPages) {
+    const body = page.format === "image"
+      ? markdownImage(page)
+      : markdownCodeBlock(page.ansi, "ansi");
+    nodeSeek.push(`::: tab-item ${page.title}\n${body}\n:::`);
   }
   for (const entry of materials) {
     nodeSeek.push(`::: tab-item ${entry.title}\n${markdownCodeBlock(entry.forumAnsiMaterial, "ansi")}\n:::`);
@@ -2573,16 +2745,14 @@ export function formatReportCopies(report, options = {}) {
   if (links) nodeSeek.push(links);
 
   const markdown = [];
-  if (hasNodeQuality) {
-    for (const page of nodeQuality.exportPages) {
-      const body = page.format === "image"
-        ? markdownImage(page)
-        : markdownCodeBlock(page.text);
-      markdown.push(`# ${page.title}\n${body}`);
-    }
+  for (const page of nodeQuality.exportPages) {
+    const body = page.format === "image"
+      ? markdownImage(page)
+      : markdownCodeBlock(page.text);
+    markdown.push(`# ${page.title}\n${body}`);
   }
   for (const entry of materials) {
-    const speedUrl = normalizeHttpsUrl(entry.report.speed_url, 2048);
+    const speedUrl = redacted ? "" : normalizeHttpsUrl(entry.report.speed_url, 2048);
     const speedMarkdown = speedUrl
       ? [entry.verificationText ? markdownCodeBlock(entry.verificationText) : "", `![SpeedQuality 测速结果](${speedUrl})`].filter(Boolean).join("\n\n")
       : markdownCodeBlock(entry.speedPlainMaterial);
@@ -2595,6 +2765,10 @@ export function formatReportCopies(report, options = {}) {
     nodeseek: nodeSeek.join("\n\n"),
     markdown: markdown.join("\n\n"),
   };
+}
+
+export function formatReportCopies(report, options = {}) {
+  return formatCopyInputs(reportCopyInputs(report, options), options.redacted === true);
 }
 
 function usageCount(value) {
@@ -2664,15 +2838,18 @@ export function renderReport(report, options = {}) {
       <a href="${escapeHtml(tabHref(tab, index))}"${tab.key === activeTab ? ' aria-current="page"' : ""}>${escapeHtml(tab.label)}</a>`).join("");
   const showTabs = tabs.length > 1;
 
-  const copyFormats = formatReportCopies(rootReport, {
+  const copyInputs = reportCopyInputs(rootReport, {
     sqReports,
     snapshot: options.snapshot,
     reportUrl: options.reportUrl,
     reportPath,
   });
+  const copyFormats = formatCopyInputs(copyInputs, false);
+  const redactedCopies = formatCopyInputs(copyInputs, true);
   const downloadBaseName = reportDownloadBaseName(report);
   const copyActions = (position) => `
       <div class="copy-actions copy-actions-${position}" role="group" aria-label="${position === "top" ? "上方" : "下方"}复制报告">
+        <label class="copy-privacy" title="复制和下载时隐藏被测服务器 IP、原报告链接和图片"><input type="checkbox" data-copy-privacy>脱敏复制</label>
         <button type="button" data-copy-source="copy-report-text">复制文本</button>
         <div class="forum-copy">
           <button class="forum-trigger" id="forum-trigger-${position}" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="forum-menu-${position}">
@@ -2692,6 +2869,9 @@ export function renderReport(report, options = {}) {
       <textarea id="copy-report-text" hidden readonly>${escapeHtml(copyFormats.text)}</textarea>
       <textarea id="copy-report-nodeseek" hidden readonly>${escapeHtml(copyFormats.nodeseek)}</textarea>
       <textarea id="copy-report-markdown" hidden readonly>${escapeHtml(copyFormats.markdown)}</textarea>
+      <textarea id="copy-report-text-redacted" hidden readonly>${escapeHtml(redactedCopies.text)}</textarea>
+      <textarea id="copy-report-nodeseek-redacted" hidden readonly>${escapeHtml(redactedCopies.nodeseek)}</textarea>
+      <textarea id="copy-report-markdown-redacted" hidden readonly>${escapeHtml(redactedCopies.markdown)}</textarea>
       <p class="copy-status" role="status" aria-live="polite"></p>`;
 
   const timeNav = isSpeedPage && sqReports.length > 1 ? `<nav class="sq-time-tabs" aria-label="按北京时间时刻切换测速结果">${sqReports.map((entry) => {
@@ -2804,6 +2984,25 @@ export function renderReport(report, options = {}) {
     (() => {
       const buttons = document.querySelectorAll("[data-copy-source]");
       const statuses = document.querySelectorAll(".copy-status");
+      const privacyOptions = document.querySelectorAll("[data-copy-privacy]");
+      const privacyKey = "speedquality-copy-privacy:" + window.location?.pathname;
+      let redacted = false;
+      const syncPrivacyOptions = () => {
+        for (const option of privacyOptions) option.checked = redacted;
+      };
+      const restorePrivacy = () => {
+        try { redacted = window.sessionStorage.getItem(privacyKey) === "1"; } catch {}
+        syncPrivacyOptions();
+      };
+      restorePrivacy();
+      window.addEventListener("pageshow", restorePrivacy);
+      for (const option of privacyOptions) {
+        option.addEventListener("change", () => {
+          redacted = option.checked;
+          syncPrivacyOptions();
+          try { window.sessionStorage.setItem(privacyKey, redacted ? "1" : "0"); } catch {}
+        });
+      }
       const forumGroups = [...document.querySelectorAll(".forum-copy")];
       const closeForumMenus = (restoreFocus = false) => {
         for (const group of forumGroups) {
@@ -2907,14 +3106,17 @@ export function renderReport(report, options = {}) {
       };
       for (const button of buttons) {
         button.addEventListener("click", async () => {
-          const source = document.getElementById(button.dataset.copySource || "");
+          const privateCopy = redacted;
+          const source = document.getElementById(button.dataset.copySource + (privateCopy ? "-redacted" : ""));
           if (!source) return;
+          const text = source.value;
+          const filename = button.dataset.download;
           const label = button.dataset.copyLabel || button.textContent.trim();
           if (button.dataset.copyLabel) closeForumMenus(true);
           try {
-            await copy(source.value);
-            if (button.dataset.download) download(source.value, button.dataset.download);
-            setStatus("已复制：" + label);
+            await copy(text);
+            if (filename) download(text, privateCopy ? "SpeedQuality_脱敏" + filename.slice(filename.lastIndexOf("_")) : filename);
+            setStatus((privateCopy ? "已脱敏复制 " : "已复制：") + label);
           } catch {
             setStatus("复制失败，请重试。");
           }
@@ -2963,6 +3165,9 @@ export function renderReport(report, options = {}) {
     .copy-actions button:hover { border-color:#fff; background:#fff; color:#000; }
     .copy-actions button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
     .copy-actions .general-md { margin-left:auto; }
+    .copy-privacy { display:inline-flex; align-items:center; gap:6px; padding:0 8px; color:#fff; font-size:13px; cursor:pointer; }
+    .copy-privacy input { margin:0; accent-color:var(--accent); }
+    .copy-privacy input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
     .forum-copy { position:relative; z-index:20; min-width:0; }
     .copy-actions .forum-trigger { display:flex; align-items:center; justify-content:center; gap:8px; width:100%; }
     .forum-trigger svg { width:12px; height:12px; flex:none; transition:transform .15s; }
@@ -3029,6 +3234,7 @@ export function renderReport(report, options = {}) {
       .copy-actions { display:grid; grid-template-columns:.75fr 1.15fr 1.2fr; gap:6px; }
       .copy-actions button { min-width:0; height:auto; min-height:44px; padding:6px 4px; font:400 12px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif; overflow-wrap:anywhere; }
       .copy-actions .general-md { margin-left:0; }
+      .copy-privacy { grid-column:1/-1; justify-self:start; min-height:44px; }
       .copy-actions .forum-trigger { height:100%; gap:5px; }
       .copy-actions .forum-menu button { min-height:48px; font-size:13px; }
       .mobile-copy-break { display:block; }

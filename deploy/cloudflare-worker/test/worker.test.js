@@ -1773,6 +1773,7 @@ test("standalone report is saved, rendered, and HTML escaped", async () => {
   assert.equal((page.match(/>复制为烧饼论坛格式<\/button>/g) || []).length, 2);
   assert.doesNotMatch(page, /保留报告分页与彩色结果/);
   assert.equal((page.match(/>复制为<span class="mobile-copy-break"><\/span>通用Markdown<\/button>/g) || []).length, 2);
+  assert.equal((page.match(/type="checkbox" data-copy-privacy>脱敏复制/g) || []).length, 2);
   const downloadBaseName = `SpeedQuality_湖北_${id}`;
   const fileNames = [...page.matchAll(/data-download="([^"]+)"/g)].map((match) => match[1]);
   assert.deepEqual(fileNames, [
@@ -1825,6 +1826,9 @@ test("standalone report is saved, rendered, and HTML escaped", async () => {
     ["copy-report-text", { value: "plain report" }],
     ["copy-report-nodeseek", { value: ":::: tabs\n::::" }],
     ["copy-report-markdown", { value: "# 速度质量" }],
+    ["copy-report-text-redacted", { value: "redacted plain report" }],
+    ["copy-report-nodeseek-redacted", { value: ":::: tabs\n脱敏结果\n::::" }],
+    ["copy-report-markdown-redacted", { value: "# 速度质量\n脱敏结果" }],
   ]);
   const buttons = [...page.matchAll(/<button\b([^>]*data-copy-source="[^"]+"[^>]*)>([\s\S]*?)<\/button>/g)]
     .slice(0, 5).map(([, attributes, content]) => ({
@@ -1843,10 +1847,16 @@ test("standalone report is saved, rendered, and HTML escaped", async () => {
   }
   let activeElement = null;
   const statuses = [{ textContent: "" }];
+  const privacyOptions = Array.from({ length: 2 }, () => ({
+    checked: false,
+    addEventListener(_event, listener) { this.change = listener; },
+  }));
+  const privacyPreferences = new Map();
   const document = {
     body: { append: () => {} },
     querySelectorAll: (selector) => selector === ".copy-status" ? statuses
-      : selector === "[data-copy-source]" ? buttons : [],
+      : selector === "[data-copy-source]" ? buttons
+        : selector === "[data-copy-privacy]" ? privacyOptions : [],
     getElementById: (id) => sources.get(id),
     createElement: (tag) => {
       if (tag === "a") {
@@ -1894,7 +1904,15 @@ test("standalone report is saved, rendered, and HTML escaped", async () => {
     document,
     navigator: {},
     setTimeout() { return 1; },
-    window: { isSecureContext: false },
+    window: {
+      isSecureContext: false,
+      location: new URL(reportUrl),
+      addEventListener() {},
+      sessionStorage: {
+        getItem: (key) => privacyPreferences.get(key),
+        setItem: (key, value) => privacyPreferences.set(key, value),
+      },
+    },
   });
   await buttons[0].listener();
   assert.deepEqual(copied, ["plain report"]);
@@ -1920,6 +1938,29 @@ test("standalone report is saved, rendered, and HTML escaped", async () => {
   await buttons[1].listener();
   assert.equal(downloads[4].filename, `${downloadBaseName}_NodeSeek_20261011000511123.md`);
   assert.equal(await blobs.get(downloads[4].href).text(), ":::: tabs\n::::");
+
+  privacyOptions[1].checked = true;
+  privacyOptions[1].change();
+  assert.equal(privacyOptions[0].checked, true);
+  assert.equal(privacyPreferences.get(`speedquality-copy-privacy:/r/${id}`), "1");
+  await buttons[0].listener();
+  assert.equal(copied.at(-1), "redacted plain report");
+  for (const button of buttons.slice(1)) await button.listener();
+  assert.equal(statuses[0].textContent, "已脱敏复制 复制为通用Markdown");
+  assert.deepEqual(downloads.slice(5).map(({ filename }) => filename), [
+    "SpeedQuality_脱敏_NodeSeek_20261011000511124.md",
+    "SpeedQuality_脱敏_IDCFlare_20261011000511125.md",
+    "SpeedQuality_脱敏_Shaobing_20261011000511126.md",
+    "SpeedQuality_脱敏_Markdown_20261011000511127.md",
+  ]);
+  for (const [index, { href }] of downloads.slice(5).entries()) {
+    assert.equal(await blobs.get(href).text(), copied.slice(-4)[index]);
+  }
+  privacyOptions[0].checked = false;
+  privacyOptions[0].change();
+  assert.equal(privacyOptions[1].checked, false);
+  await buttons[0].listener();
+  assert.equal(copied.at(-1), "plain report");
 
   // Existing shared links and their full IDs must survive the generator change.
   for (const legacyID of ["AtFndd9_BFJU", "N-C3o7Ysaaj9"]) {
@@ -2438,8 +2479,9 @@ test("dual-stack metadata survives report submission without retaining proofs or
     assert.ok(copy.includes('武汉电信1号（IPv6）'));
   }
   const page=renderReport(stored);
-  assert.equal((page.match(/武汉电信1号（IPv4） · 第三方/g)||[]).length,5);
-  assert.equal((page.match(/武汉电信1号（IPv6） · 第三方/g)||[]).length,5);
+  const displayedReport = page.replace(/<textarea\b[^>]*>[\s\S]*?<\/textarea>/g, "");
+  assert.equal((displayedReport.match(/武汉电信1号（IPv4） · 第三方/g) || []).length, 2);
+  assert.equal((displayedReport.match(/武汉电信1号（IPv6） · 第三方/g) || []).length, 2);
   assert.deepEqual(reportPreviewModel(stored).rows.map(row=>row.node.name),['武汉电信1号（IPv4）','武汉电信1号（IPv6）']);
 });
 

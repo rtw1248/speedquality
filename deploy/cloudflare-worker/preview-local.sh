@@ -6,7 +6,7 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 VENV_DIR="${SPEEDQUALITY_PREVIEW_VENV:-$SCRIPT_DIR/.venv}"
 VENV_PYTHON="$VENV_DIR/bin/python"
 PREVIEW_HOST="${HOST:-127.0.0.1}"
-PREVIEW_PORT="${PORT:-4173}"
+PREVIEW_PORT="${PORT:-54173}"
 BUILD_ONLY=0
 
 usage() {
@@ -17,7 +17,7 @@ usage() {
 
 环境变量:
   HOST  监听地址，默认 127.0.0.1
-  PORT  监听端口，默认 4173
+  PORT  监听端口，默认 54173
   SPEEDQUALITY_PREVIEW_SNAPSHOT  可选的 NodeQuality 安全快照 JSON
 EOF
 }
